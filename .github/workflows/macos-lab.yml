@@ -71,7 +71,6 @@ jobs:
               echo "main"
             fi
           }
-
           CORE_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_CORE_REF")
           NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
           CFG_DIR=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
@@ -89,7 +88,6 @@ jobs:
         with:
           path: device
           submodules: recursive
-
       - name: Check out core sources
         uses: actions/checkout@v4
         with:
@@ -97,14 +95,12 @@ jobs:
           ref: ${{ steps.refs.outputs.core_ref }}
           path: UniXNU
           submodules: recursive
-
       - name: Check out NativeMetal sources
         uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
           ref: ${{ steps.refs.outputs.nativemetal_ref }}
           path: NativeMetal
-
       - name: Check out firmware sources
         uses: actions/checkout@v4
         with:
@@ -112,7 +108,6 @@ jobs:
           ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
           path: uefi-sheng
           submodules: false
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
@@ -158,7 +153,6 @@ jobs:
 
       - name: Install build tools
         run: |
-          set -euo pipefail
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
@@ -177,6 +171,7 @@ jobs:
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+
           RUST_CHANNEL="stable"
           if [ -f "NativeMetal/rust-toolchain.toml" ]; then
             PARSED=$(python3 - <<'PY'
@@ -216,10 +211,10 @@ jobs:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
           restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
           path: |
-            UniXNU/out/xnu-inputs.json
-            UniXNU/out/tree/.cache/xnu-work
-            UniXNU/out/tree/.cache/fakeroot
-            UniXNU/out/tree/build/xnu
+            ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
+            ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
 
       - name: Prepare installation
         working-directory: UniXNU
@@ -271,30 +266,27 @@ jobs:
           mkdir -p artifacts
           cp "$WORK_DIR/boot/boot.img" "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
           [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
-          if [ "$BUILD_ROOT_STORAGE" = true ]; then
-            test -f "$WORK_DIR/userdata-root.json"
-            test -f "$WORK_DIR/userdata-root.img"
+          if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
             cp "$WORK_DIR/userdata-root.json" artifacts/
-            zstd -19 -f -o artifacts/userdata-root.img.zst "$WORK_DIR/userdata-root.img"
+            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
           fi
 
-      - name: Publish image
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: sheng-macos-27-${{ inputs.page_size }}
           path: artifacts/
           compression-level: 0
           retention-days: 1
 
-      - name: Upload build logs on failure
+      - uses: actions/upload-artifact@v4
         if: failure()
-        uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}-build-logs
+          name: build-logs-${{ inputs.page_size }}
           path: |
-            device/**/*.log
-            UniXNU/out/tree/**/*.log
-            UniXNU/out/feeds/**/build.log
+            UniXNU/out/sheng/*/*/logs/*.log
+            UniXNU/out/sheng/*/*/tree/build/native-metal/*.log
+            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.log
+            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.command.json
           retention-days: 1
 
       - name: Save build inputs
@@ -316,7 +308,7 @@ jobs:
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
           path: |
-            UniXNU/out/xnu-inputs.json
-            UniXNU/out/tree/.cache/xnu-work
-            UniXNU/out/tree/.cache/fakeroot
-            UniXNU/out/tree/build/xnu
+            ${{ steps.refs.outputs.work_dir }}/xnu-inputs.json
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/xnu-work
+            ${{ steps.refs.outputs.work_dir }}/tree/.cache/fakeroot
+            ${{ steps.refs.outputs.work_dir }}/tree/build/xnu
