@@ -1702,3 +1702,10 @@ extern "C" void sheng_cpufreq_probe(void) {
         if (kernel_thread_start(governorThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     }
 }
+
+/* Fallback definition for the Wi-Fi AWDL panel-power hook, for configurations where the Wi-Fi
+ * driver does not provide it: the reference above is weak_import and null-checked, but the static
+ * kernel link still requires the symbol to exist. This weak definition yields to the driver's own
+ * whenever that is linked in; while it stands it is a no-op, exactly the behaviour the null check
+ * falls back to when the hook is absent. */
+extern "C" __attribute__((weak)) void sheng_wifi_awdl_panel_power(int on) { (void)on; }
