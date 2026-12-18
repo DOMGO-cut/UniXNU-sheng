@@ -3404,3 +3404,17 @@ void boot_log_tick(unsigned now) {
   thread_t thread;
   if (kernel_thread_start_priority(writer, 0, BASEPRI_KERNEL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
 }
+
+/* Fallback definitions for the native-4K code-signing counters, for configurations where the kernel
+ * does not provide them (CONFIG_XNU_NATIVE_CS_HASH_CACHE=n, the 16 KiB default): the references in
+ * this file are weak_import, but the static kernel link still requires every referenced symbol to
+ * exist. These weak definitions yield to the kernel's own counters whenever those are linked in;
+ * while they stand, the counters simply read as zero. */
+__attribute__((weak)) uint64_t cs_native4k_read_ticks = 0;
+__attribute__((weak)) uint64_t cs_native4k_hash_ticks = 0;
+__attribute__((weak)) uint64_t cs_native4k_bytes = 0;
+__attribute__((weak)) uint64_t cs_native4k_digest_wall[2] = {0, 0};
+__attribute__((weak)) uint64_t cs_native4k_digest_cpu[2] = {0, 0};
+__attribute__((weak)) uint64_t cs_native4k_digest_bytes[2] = {0, 0};
+__attribute__((weak)) uint64_t cs_native4k_chunk_ticks = 0;
+__attribute__((weak)) uint64_t cs_native4k_record_ticks = 0;
