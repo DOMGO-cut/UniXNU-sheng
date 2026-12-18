@@ -1352,3 +1352,11 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
 #endif
 }
 #endif
+
+/* Fallback definitions for the Ath12kWifi M3 hooks, for configurations where the Wi-Fi driver does
+ * not provide them: the references above are weak_import with an availability check, but the static
+ * kernel link still requires every referenced symbol to exist. These weak definitions yield to the
+ * driver's own whenever those are linked in; the state stub reports NW_M3_AWAKE (0), so the sleep
+ * path behaves exactly as it does when M3 is unavailable. */
+extern "C" __attribute__((weak)) int nw_wifi_m3_request(int enter) { (void)enter; return 0; }
+extern "C" __attribute__((weak)) int nw_wifi_m3_state(void) { return 0; }
