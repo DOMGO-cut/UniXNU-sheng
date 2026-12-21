@@ -32,7 +32,6 @@ extern "C" {
 #include "ShengAdsp.h"
 #include "ShengBattmgr.h"
 #include "ShengChargeAuth.h"
-#include "ShengPenPower.h"
 #include "ShengPowerPolicy.h"
 #include "ThermalProbe.h"
 #include "ThermalPolicy.h"
@@ -42,6 +41,7 @@ extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) __a
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" {volatile int32_t sheng_battery_ac_connected = -1;}
 
+extern "C" void sheng_touch_charger_changed(int) __attribute__((weak_import));
 extern "C" void qcom_dwc3_vbus(int) __attribute__((weak_import));
 // The USB-C owner (32779) shares this channel: QcomDwc3 asks what is on the cable over UCSI.
 extern "C" uint32_t qcom_ucsi_start(uint8_t *) __attribute__((weak_import));
@@ -51,6 +51,10 @@ extern "C" bool qcom_ucsi_polling(void) __attribute__((weak_import));
 extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *) __attribute__((weak_import));
 extern "C" int qcom_ucsi_data_host(void) __attribute__((weak_import));
 extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
+// The Type-C Alt-Mode owner (32780) shares PMIC_RTR_ADSP_APPS when DisplayPort bring-up is enabled (dp=1).
+extern "C" uint32_t sheng_dp_altmode_start(uint8_t *) __attribute__((weak_import));
+extern "C" uint32_t sheng_dp_altmode_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
+extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed), [1] percent, [2] mV,
@@ -108,12 +112,9 @@ class ShengBattery : public IOPMPowerSource {
     IOTimerEventSource *acDebounceTimer = nullptr;
     bool acDebounceArmed = false;
     bool serialPublished = false, lastChargeFaulted = false, thermalBypassEnabled = true;
-    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0, thermalBypassActive = 0;
+    uint8_t lastSmartChgMode = 0, lastSmartChgPct = 0;
+    ShengBatteryThermalBypass thermalBypassState = {};
     ShengChargeAuth auth;
-    ShengPenPower penPower;
-    IOTimerEventSource *penTimer = nullptr;
-    bool penEnabled = false;
-    bool penDockKnown = false, penDocked = false;
     bool chargeAuthEnabled = true;
     bool cableKnown = false, usbDisconnected = false;
     uint32_t cableGeneration = 0;
@@ -158,7 +159,11 @@ class ShengBattery : public IOPMPowerSource {
         }
         const int connected = ((status >> 19) & 1) && !usbDisconnected;
         const int pd_sink = ((status >> 16) & 7) == 3 && !((status >> 20) & 1);
-        sheng_charge_auth_observe(&auth, connected, pd_sink ? 6 : 5, now);
+        /* Match SharkyWoA bm_auth_should_start_mipps(): accept either UCSI PD sink OR firmware RealType PD/DRP/PPS. */
+        const int real_type = ((bm.valid >> BmRealType) & 1u) ? bm.value[BmRealType] : 0;
+        const int xm_pd = ((bm.valid >> BmUsbOnline) & 1u) && bm.value[BmUsbOnline] != 0 &&
+                          real_type >= 6 && real_type <= 8;
+        sheng_charge_auth_observe(&auth, connected, (pd_sink || xm_pd) ? 6 : 5, now);
         return true;
     }
 
@@ -233,11 +238,13 @@ class ShengBattery : public IOPMPowerSource {
                 if (tsnap.gpu_mc != THERMAL_NONE && (maxSocMc == THERMAL_NONE || tsnap.gpu_mc > maxSocMc))
                     maxSocMc = tsnap.gpu_mc;
             }
-            limit = sheng_battery_thermal_bypass_update(
-                &thermalBypassActive, thermalBypassEnabled ? 1 : 0, userLimit,
-                (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1, maxSocMc);
+            const int32_t battTempMc = s.temperature_valid ? (int32_t)s.temperature * 10 : THERMAL_NONE;
+            limit = sheng_battery_thermal_bypass_step(
+                &thermalBypassState, thermalBypassEnabled ? 1 : 0, userLimit,
+                (s.external_known && s.external) ? 1 : 0, s.present ? s.percent : -1,
+                maxSocMc, battTempMc, chargeNowMs());
         } else {
-            thermalBypassActive = 0u;
+            thermalBypassState = {};
         }
         sheng_battmgr_set_charge_limit(&bm, limit);
         const uint8_t activeMode = bm.charge_suspended_by_us ? (bm.smart_chg_mode ? bm.smart_chg_mode : 1u) : 0u;
@@ -259,62 +266,29 @@ class ShengBattery : public IOPMPowerSource {
 
     void pump() {
         if (!wasUp) return;
-        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 || bm.suspend_in_flight >= 0 || penPower.in_flight) return;
+        if (auth.pending || bm.in_flight || bm.limit_in_flight || bm.keyboard_in_flight >= 0 || bm.suspend_in_flight >= 0) return;
         uint8_t out[SHENG_CHARGE_REQUEST_BYTES];
         uint32_t n = sheng_battmgr_next(&bm, out);
         if (!n) {
             if (auth.state == ChargeHostRole) {
-                auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
-                if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
+                // While DP Alt-Mode is active (e.g. PD pass-through charging on a C-to-DP hub),
+                // skip MiPPS DR_Swap so ADSP does not disrupt the active DisplayPort Alt-Mode session.
+                if (&sheng_dp_is_active && sheng_dp_is_active()) {
+                    auth.host_ready = -16;
+                } else {
+                    auth.host_ready = qcom_ucsi_data_host ? qcom_ucsi_data_host() : -95;
+                    if (!auth.host_ready && qcom_ucsi_request_data_host) ucsiSend(qcom_ucsi_request_data_host(ucsiOut));
+                }
             }
             n = sheng_charge_auth_next(&auth, chargeNowMs(), out);
         }
         if (!n) {
             const uint32_t delay = sheng_charge_auth_wait_ms(&auth, chargeNowMs());
             if (delay) authTimer->setTimeoutMS(delay);
-            if (penEnabled) n = pen_power_next(&penPower, out);
         }
         if (!n) return;
         if (sheng_adsp_send(channel, out, n)) native_battery_stats[15] = native_battery_stats[15] + 1;  // the timer skips the field
-        request->setTimeoutMS(penPower.in_flight ? 500 : kRequestMs);
-    }
-    void publishPen() {
-        static const char *keys[PenPowerFields] = {"PenMacLow", "PenMacHigh", "TxIout", "TxVout", "Soc",
-            "Hall3", "Hall4", "TxState", "PlaceError"};
-        OSDictionary *snapshot = OSDictionary::withCapacity(15);
-        if (!snapshot) return;
-        const auto put = [&](const char *key, uint64_t value) {
-            OSNumber *n = OSNumber::withNumber(value, 64);
-            if (n) {snapshot->setObject(key, n); n->release();}
-        };
-        put("Version", 1); put("Sequence", penPower.sequence); put("SampleTimeMs", penPower.sampled_ms);
-        put("ValidMask", penPower.valid); put("Errors", penPower.errors);
-        put("LastResult", (uint32_t)penPower.last_result);
-        for (unsigned i = 0; i < PenPowerFields; ++i) put(keys[i], penPower.value[i]);
-        setProperty("ShengPenState", snapshot); snapshot->release();
-        const unsigned hallMask=(1u<<PenHall3)|(1u<<PenHall4);
-        if((penPower.valid&hallMask)==hallMask && penPower.value[PenHall3]<=1 && penPower.value[PenHall4]<=1) {
-            const bool docked=penPower.value[PenHall3]==0 || penPower.value[PenHall4]==0;
-            const bool changed=penDockKnown && docked!=penDocked;
-            penDockKnown=true;penDocked=docked;
-            // Wake the owning UI on physical edges only, not on every battery
-            // snapshot or BLE pressure report. Consumers still read/validate it.
-            if(changed)messageClients(kIOMessageServicePropertyChange);
-        }
-    }
-    static void penTick(OSObject *owner, IOTimerEventSource *sender) {
-        ShengBattery *self = OSDynamicCast(ShengBattery, owner);
-        if (!self || !self->penEnabled) return;
-        const uint64_t now = chargeNowMs();
-        if (self->wasUp) {
-            // Abort a stalled pen-only cycle without touching battery/auth requests.
-            if (self->penPower.active && now - self->penPower.started_ms > 5000) {
-                if (self->penPower.in_flight) self->request->cancelTimeout();
-                pen_power_invalidate(&self->penPower); self->publishPen();
-            }
-            pen_power_begin(&self->penPower, now); self->pump();
-        }
-        sender->setTimeoutMS(1000);
+        request->setTimeoutMS(kRequestMs);
     }
     void number(const char *key, int64_t value) {
         const OSSymbol *symbol = OSSymbol::withCString(key);
@@ -342,7 +316,10 @@ class ShengBattery : public IOPMPowerSource {
         static const int charger[13] = {BmUsbOnline, BmUsbType, BmUsbAdapter, BmRealType, BmUsbLimit, BmUsbMax, BmUsbVoltage, BmUsbCurrent,
                                         BmStatus, BmChargeType, BmThermalLevel, BmChargeCurrent, BmPowerMax};
         static const int milli[13] = {0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0};
-        if (qcom_dwc3_vbus && (bm.valid >> BmUsbOnline) & 1u) qcom_dwc3_vbus(bm.value[BmUsbOnline]);
+        if ((bm.valid >> BmUsbOnline) & 1u) {
+            if (qcom_dwc3_vbus) qcom_dwc3_vbus(bm.value[BmUsbOnline]);
+            if (sheng_touch_charger_changed) sheng_touch_charger_changed(bm.value[BmUsbOnline]);
+        }
         for (unsigned i = 0; i < 13; ++i)
             native_charger_stats[i] = (bm.valid >> charger[i]) & 1u ? (milli[i] ? bm.value[charger[i]] / 1000 : bm.value[charger[i]]) : -1;
         static const int bits[5] = {BmAuthentic, BmSlaveAuthentic, BmPdVerified, BmInputSuspend, BmSmartChg};
@@ -583,7 +560,6 @@ class ShengBattery : public IOPMPowerSource {
                 self->cableKnown = self->usbDisconnected = false;
                 self->bm.sdp_limit_ua = self->sdpLimit;
                 self->wasUp = false;
-                pen_power_invalidate(&self->penPower); if (self->penEnabled) self->publishPen();
             }
             const bool before = self->wasUp;
             self->wasUp = up;
@@ -599,10 +575,13 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_adsp_send(self->channel, enable, sheng_battmgr_enable_request(enable));
                 if (qcom_ucsi_start && self->ucsiDelayMs) {self->ucsiPending = true; self->ucsiTimer->setTimeoutMS(self->ucsiDelayMs);}
                 else if (qcom_ucsi_start) self->ucsiSend(qcom_ucsi_start(self->ucsiOut));
+                if (sheng_dp_altmode_start) {
+                    const uint32_t n = sheng_dp_altmode_start(self->ucsiOut);
+                    if (n && n <= kMessage) sheng_adsp_send(self->channel, self->ucsiOut, n);
+                }
                 sheng_battmgr_refresh(&self->bm, 1);
                 self->pump();
                 self->refresh->setTimeoutMS(kRefreshMs);
-                if (self->penEnabled) self->penTimer->setTimeoutMS(1000);
             }
             if (!up && before) {
                 self->request->cancelTimeout(); self->authTimer->cancelTimeout();
@@ -614,7 +593,6 @@ class ShengBattery : public IOPMPowerSource {
                 sheng_battmgr_init(&self->bm); self->bm.sdp_limit_ua = self->sdpLimit;
                 sheng_charge_auth_init(&self->auth, self->chargeAuthEnabled ? &kChargeCrypto : nullptr);
                 self->cableKnown = self->usbDisconnected = false;
-                pen_power_invalidate(&self->penPower); if (self->penEnabled) self->publishPen();
             }
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -655,11 +633,12 @@ class ShengBattery : public IOPMPowerSource {
                 self->pump();
                 continue;
             }
-            const int penResult = pen_power_receive(&self->penPower, data, length, chargeNowMs());
-            if (penResult) {
-                self->request->cancelTimeout();
-                if (penResult == 2) self->publishPen();
-                self->pump(); continue;
+            if (sheng_dp_altmode_receive && length >= 4 &&
+                ((uint32_t)data[0] | ((uint32_t)data[1] << 8) | ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24)) == 32780u) {
+                const uint32_t reply = sheng_dp_altmode_receive(data, length, self->ucsiOut);
+                if (reply && reply <= kMessage && self->channel)
+                    sheng_adsp_send(self->channel, self->ucsiOut, reply);
+                continue;
             }
             if (sheng_charge_auth_receive(&self->auth, data, length, chargeNowMs())) {
                 self->request->cancelTimeout();
@@ -684,10 +663,6 @@ class ShengBattery : public IOPMPowerSource {
     static void requestAction(OSObject *owner, IOTimerEventSource *) {
         ShengBattery *self = OSDynamicCast(ShengBattery, owner);
         if (!self || !self->wasUp) return;
-        if (self->penPower.in_flight) {
-            if (pen_power_timeout(&self->penPower, chargeNowMs()) == 2) self->publishPen();
-            self->pump(); return;
-        }
         if (self->auth.pending) {
             sheng_charge_auth_timeout(&self->auth, chargeNowMs()); self->handle(BmAnswer); return;
         }
@@ -712,9 +687,6 @@ public:
     bool startBattery() {
         sheng_battmgr_init(&bm);
         sheng_battmgr_ac_debounce_init(&acDebounce);
-        pen_power_init(&penPower);
-        uint32_t pen = 0;
-        penEnabled = PE_parse_boot_argn("touch-pen", &pen, sizeof pen) && pen == 1;
         uint32_t authentication = 1;
         PE_parse_boot_argn("charge-auth", &authentication, sizeof authentication);
         chargeAuthEnabled = authentication != 0;
@@ -736,14 +708,12 @@ public:
         ucsiTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::ucsiTick);
         authTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::authAction);
         acDebounceTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::acDebounceAction);
-        if (penEnabled) penTimer = IOTimerEventSource::timerEventSource(this, &ShengBattery::penTick);
         if (!loop || !ringLock || !inbox || !request || !refresh || !ucsiTimer || !authTimer || !acDebounceTimer ||
             loop->addEventSource(inbox) != kIOReturnSuccess ||
             loop->addEventSource(request) != kIOReturnSuccess || loop->addEventSource(refresh) != kIOReturnSuccess ||
             loop->addEventSource(ucsiTimer) != kIOReturnSuccess || loop->addEventSource(authTimer) != kIOReturnSuccess ||
             loop->addEventSource(acDebounceTimer) != kIOReturnSuccess)
             return false;
-        if (penEnabled && (!penTimer || loop->addEventSource(penTimer) != kIOReturnSuccess)) return false;
         native_battery_stats[0] = 1;
         const ShengAdspClient client = {&ShengBattery::dspState, &ShengBattery::dspReceive};
         channel = sheng_adsp_channel ? sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &client, this) : nullptr;

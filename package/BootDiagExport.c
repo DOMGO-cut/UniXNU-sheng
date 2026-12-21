@@ -20,63 +20,6 @@
 extern int boot_diag_request;
 extern volatile int boot_diag_status;
 SYSCTL_DECL(_kern);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-extern void sheng_pen_update(unsigned, unsigned);
-extern unsigned native_hid_pen_options(unsigned, bool);
-extern bool native_hid_pen_options_valid(unsigned);
-extern void native_hid_pen_keymap_ready(unsigned);
-extern void native_hid_pen_ble_telemetry(uint64_t out[6]) __attribute__((weak_import));
-extern void native_hid_pen_ble_last_id(uint32_t *vid, uint32_t *pid) __attribute__((weak_import));
-extern volatile uint32_t native_pen_thp_diag[8] __attribute__((weak_import));
-// A bounded local preference only. This does not grant access to pen input.
-static int unixnu_pen_motion SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
-  unsigned enabled=0;
-  if(!PE_parse_boot_argn("touch-pen",&enabled,sizeof enabled) || enabled!=1)return ENOTSUP;
-  int value=(int)native_hid_pen_options(0,false);
-  const int result=sysctl_handle_int(oidp,&value,0,req);
-  if(result || !req->newptr)return result;
-  if(value<0 || !native_hid_pen_options_valid((unsigned)value))return EINVAL;
-  native_hid_pen_options((unsigned)value,true);
-  return 0;
-}
-static const char d_pen_motion[] BDE_DC = "Focus Pen scroll percent and stabilization level";
-SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_motion, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
-            NULL, 0, unixnu_pen_motion, "I", d_pen_motion);
-
-static int unixnu_pen_ble_state SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
-  unsigned enabled = 0;
-  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
-  uint64_t state[6] = {1, 0, 0, 0, 0, 0};
-  if (&native_hid_pen_ble_telemetry) native_hid_pen_ble_telemetry(state);
-  return SYSCTL_OUT(req, state, sizeof state);
-}
-static const char d_pen_ble[] BDE_DC = "Read-only Focus Pen kernel BLE pressure and barrel telemetry";
-SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_ble_state, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
-            NULL, 0, unixnu_pen_ble_state, "S", d_pen_ble);
-
-static int unixnu_pen_input SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
-  unsigned enabled = 0;
-  if (!PE_parse_boot_argn("touch-pen", &enabled, sizeof enabled) || enabled != 1) return ENOTSUP;
-  if (!req->newptr || req->newlen != 2 * sizeof(uint32_t)) return EINVAL;
-  uint32_t sample[2];
-  const int result = SYSCTL_IN(req, sample, sizeof sample);
-  if (result) return result;
-  if(sample[0]>2)return EINVAL;
-  if(sample[0]==2) {
-    if(sample[1] && !native_hid_pen_options_valid(sample[1]))return EINVAL;
-    native_hid_pen_keymap_ready(sample[1]);return 0;
-  }
-  if(sample[1]>(sample[0]==0?8191u:7u))return EINVAL;
-  sheng_pen_update(sample[0], sample[1]);
-  return 0;
-}
-static const char d_pen_input[] BDE_DC = "Local Focus Pen pressure and barrel state";
-SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_input, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
-            NULL, 0, unixnu_pen_input, "S", d_pen_input);
-#endif
 static const char d_diag_req[] BDE_DC = "Request one enabled diagnostic export";
 static const char d_diag_st[] BDE_DC = "Diagnostic export state";
 SYSCTL_INT(_kern, OID_AUTO, unixnu_diag_request, CTLFLAG_RW | CTLFLAG_LOCKED,
@@ -189,6 +132,9 @@ static const char d_touch_diag[] BDE_DC = "One frame of the touch thread: counte
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_touch_diag, "A",
             d_touch_diag);
 
+#define SHENG_FAIRPLAY_LOAD(symbol) (&(symbol) ? __atomic_load_n(&(symbol), __ATOMIC_RELAXED) : 0)
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // Read-only telemetry for SoftwareAES hardware-key selectors and per-process hv_vmm_present filtering.
 // Read with `sysctl -n kern.unixnu_fairplay_diag`.
 #include "FairPlayDiagExport.h"
@@ -204,7 +150,6 @@ extern volatile uint32_t native_aes_refused_queries __attribute__((weak_import))
 extern volatile uint32_t native_aes_last_refused_query __attribute__((weak_import));
 extern volatile uint32_t native_aes_bad_requests __attribute__((weak_import));
 extern volatile uint32_t native_vmm_hide_hits __attribute__((weak_import));
-#define SHENG_FAIRPLAY_LOAD(symbol) (&(symbol) ? __atomic_load_n(&(symbol), __ATOMIC_RELAXED) : 0)
 static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   char hide[256];
@@ -231,6 +176,7 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 static const char d_fp_diag[] BDE_DC = "SoftwareAES selector, question and malformed-request counters and vmm-hide telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
             d_fp_diag);
+#endif
 
 // Read-only telemetry for AppleKeyStoreState selectors, per-user bag handles (< -3) and recent non-wrap calls.
 // Read with `sysctl -n kern.unixnu_aks_diag`.
@@ -303,6 +249,7 @@ static const char d_aks_diag[] BDE_DC = "AppleKeyStoreState selector, per-user h
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_aks_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_aks_diag, "A",
             d_aks_diag);
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // Device-tree properties asked for by name and not found (the XNU patch iokit-dt-property-miss-report.patch records the
 // last 64). Read with `sysctl -n kern.unixnu_dt_miss`; empty when the kernel lacks the patch.
 #include "DtMissExport.h"
@@ -390,6 +337,7 @@ static int unixnu_fp_calls SYSCTL_HANDLER_ARGS {
 static const char d_fp_calls[] BDE_DC = "External-method calls to FairPlayIOKit user clients";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fp_calls, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fp_calls, "A",
             d_fp_calls);
+#endif
 
 // Read-only live battery, charger and MiPPS auth counters (ShengBattery.cpp); reading never touches hardware or blocks.
 // Read with `sysctl -n kern.unixnu_charger_diag`.
@@ -720,7 +668,7 @@ static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
   if (value < 0) return EINVAL;
   return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
 }
-static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x41000044=cluster power collapse)";
+static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down, 0x41000044=cluster)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 
@@ -754,6 +702,39 @@ static int unixnu_ufs_readv SYSCTL_HANDLER_ARGS {
 static const char d_ufs_readv[] BDE_DC = "UFS pipelined multi-slot store reads (0=single run, 1=pipelined)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_ufs_readv, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_ufs_readv, "I", d_ufs_readv);
+
+extern size_t sheng_dp_format_report(char *out, size_t capacity) __attribute__((weak_import));
+extern int sheng_dp_control(int set, int value) __attribute__((weak_import));
+static int unixnu_dp_status SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_dp_format_report) return ENOTSUP;
+  const size_t capacity = 2048u;
+  char *text = IOMallocData(capacity);
+  if (!text) return ENOMEM;
+  const size_t length = sheng_dp_format_report(text, capacity);
+  const int error = SYSCTL_OUT(req, text, length);
+  IOFreeData(text, capacity);
+  return error;
+}
+static const char d_dp_status[] BDE_DC = "USB-C DisplayPort Alt-Mode status, DPCD, link training, and EDID modes (dp=1/2/3)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dp_status, "A", d_dp_status);
+
+static int unixnu_dp_ctrl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!&sheng_dp_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = sheng_dp_control(0, 0);
+  if (value < 0) return ENOTSUP;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int rc = sheng_dp_control(1, value);
+  return rc == -2 ? EINVAL : rc < 0 ? ENOTSUP : 0;
+}
+static const char d_dp_ctrl[] BDE_DC = "USB-C DP ctrl: 1=reprobe 2=hw 3=off 4=train+TPG 5=TPG-off 6=flip-lanemap 7=next-mode";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_dp_ctrl, "I", d_dp_ctrl);
 
 static int unixnu_wifi_aspm SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -861,6 +842,29 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
   return SYSCTL_OUT(req, text, len + 1);
 }
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
+extern bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
+
+static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  const bool ready = &native_dpu_ubwc_ready && native_dpu_ubwc_ready();
+  int value = (ready && &native_dpu9_ubwc_mode)
+      ? (int)__atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE)
+      : 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (value < 0 || value > 2) return EINVAL;
+  if (value && !ready) return ENOTSUP;
+  if (!&native_dpu9_ubwc_mode) return ENOTSUP;
+  __atomic_store_n(&native_dpu9_ubwc_mode, (int32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+static const char d_dpu_ubwc_scanout[] BDE_DC = "Enable DPU UBWC 4.0 direct scanout (0=off, 1=apps, 2=all)";
+SYSCTL_PROC(_hw, OID_AUTO, unixnu_dpu_ubwc_scanout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_dpu_ubwc_scanout, "I", d_dpu_ubwc_scanout);
+
 static const char d_pm_settings[] BDE_DC = "Sheng power policy mode, IOPM settings mask, and live power state";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_pm_settings, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_pm_settings, "A",
             d_pm_settings);
@@ -1490,17 +1494,6 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     DD_PUT(f_touch, native_touch_stage_done, &native_touch_frames ? native_touch_frames : 0u,
            &native_touch_error ? native_touch_error : 0, i0, i1, i2, w0, w1, w2, w3, w4, w5);
   }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-  if (&native_pen_thp_diag) {
-    uint32_t bvid = 0, bpid = 0;
-    if (&native_hid_pen_ble_last_id) native_hid_pen_ble_last_id(&bvid, &bpid);
-    static const char f_pen[] BL_DC_STR =
-      "[pen] 0x1d=%u dec=%u other=%u last_other=0x%x mode=0x%x xy=%u,%u p=%u ble=%x:%x\n";
-    DD_PUT(f_pen, native_pen_thp_diag[0], native_pen_thp_diag[1], native_pen_thp_diag[2],
-           native_pen_thp_diag[3], native_pen_thp_diag[4], native_pen_thp_diag[5],
-           native_pen_thp_diag[6], native_pen_thp_diag[7], bvid, bpid);
-  }
-#endif
 #pragma clang diagnostic pop
   text[len] = 0;
   const int error = SYSCTL_OUT(req, text, len);
