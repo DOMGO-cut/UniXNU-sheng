@@ -142,6 +142,21 @@ jobs:
           path: uefi-sheng
           submodules: false
 
+      - name: silence UEFI framebuffer debug text
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('uefi-sheng/Silicon/Silicium/SiliciumPkg/SiliciumPkg.dsc.inc')
+          text = p.read_text()
+          old = 'gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x8007EE0F'
+          new = 'gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x00000000'
+          count = text.count(old)
+          if count != 1:
+              raise SystemExit(f'Expected 1 occurrence of {old} in {p}, found {count}')
+          p.write_text(text.replace(old, new, 1))
+          print(f'Patched {p}: {old} -> {new}')
+          PY
+
       - name: select Xcode
         run: |
           XCODE_DEV=""
